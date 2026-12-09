@@ -1,0 +1,153 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- $fn := include "soc.fullname" . }}
+{{- $root := . }}
+# 1) Denegar todo por defecto (entrada y salida) para los pods de esta release.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-default-deny
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/instance: {{ .Release.Name }} }
+  policyTypes: [Ingress, Egress]
+---
+# 2) DNS para todos MENOS el sandbox (que no necesita resolver nada).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-allow-dns
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/instance, operator: In, values: [{{ .Release.Name | quote }}] }
+      - { key: app.kubernetes.io/component, operator: NotIn, values: ["sandbox"] }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+# 3) API: entra solo desde el ingress; sale a NATS y Temporal.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-api
+spec:
+  podSelector:
+    matchLabels: {{- include "soc.selector" (dict "root" . "component" "api") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ $np.ingressControllerNamespace }} } }
+      ports: [{ port: 8000 }]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ $np.natsNamespace }} } }
+      ports: [{ port: 4222 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ $np.temporalNamespace }} } }
+      ports: [{ port: 7233 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16] } }]
+      ports: [{ port: 443 }]   # JWKS del IdP
+---
+# 4) Ingest: sin entrada; sale a NATS y Temporal.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-ingest
+spec:
+  podSelector:
+    matchLabels: {{- include "soc.selector" (dict "root" . "component" "ingest") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ $np.natsNamespace }} } }
+      ports: [{ port: 4222 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ $np.temporalNamespace }} } }
+      ports: [{ port: 7233 }]
+---
+# 5) Worker: sin entrada; sale a Temporal y a los tres agentes (A2A).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-worker
+spec:
+  podSelector:
+    matchLabels: {{- include "soc.selector" (dict "root" . "component" "worker") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ $np.temporalNamespace }} } }
+      ports: [{ port: 7233 }]
+    - to:
+        - podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/instance, operator: In, values: [{{ .Release.Name | quote }}] }
+              - { key: app.kubernetes.io/component, operator: In, values: ["triage", "investigation", "containment"] }
+      ports: [{ port: 9101 }, { port: 9102 }, { port: 9103 }]
+{{- range $agent, $port := dict "triage" 9101 "investigation" 9102 "containment" 9103 }}
+---
+# 6) Agente {{ $agent }}: entra solo el worker; sale al MCP, al modelo y a Langfuse (443){{ if eq $agent "containment" }} y al sandbox{{ end }}.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-{{ $agent }}
+spec:
+  podSelector:
+    matchLabels: {{- include "soc.selector" (dict "root" $root "component" $agent) | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {{- include "soc.selector" (dict "root" $root "component" "worker") | nindent 14 }}
+      ports: [{ port: {{ $port }} }]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {{- include "soc.selector" (dict "root" $root "component" "mcp-secops") | nindent 14 }}
+      ports: [{ port: 8001 }]
+    {{- if eq $agent "containment" }}
+    - to:
+        - podSelector:
+            matchLabels: {{- include "soc.selector" (dict "root" $root "component" "sandbox") | nindent 14 }}
+      ports: [{ port: 9200 }]
+    {{- end }}
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16] } }]
+      ports: [{ port: 443 }]
+{{- end }}
+---
+# 7) MCP secops: entra solo desde los agentes; sin salida (en real: abra su SIEM/EDR/firewall).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-mcp-secops
+spec:
+  podSelector:
+    matchLabels: {{- include "soc.selector" (dict "root" . "component" "mcp-secops") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/instance, operator: In, values: [{{ .Release.Name | quote }}] }
+              - { key: app.kubernetes.io/component, operator: In, values: ["triage", "investigation", "containment"] }
+      ports: [{ port: 8001 }]
+---
+# 8) Sandbox: entra SOLO el agente de contención; CERO salida (ni DNS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-sandbox
+spec:
+  podSelector:
+    matchLabels: {{- include "soc.selector" (dict "root" . "component" "sandbox") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {{- include "soc.selector" (dict "root" . "component" "containment") | nindent 14 }}
+      ports: [{ port: 9200 }]
+{{- end }}

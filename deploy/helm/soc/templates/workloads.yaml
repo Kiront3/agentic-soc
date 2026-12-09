@@ -1,0 +1,142 @@
+{{- $root := . }}
+{{- $fn := include "soc.fullname" . }}
+{{- range $name, $c := (include "soc.components" . | fromYaml) }}
+{{- $v := index $root.Values $c.values }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fn }}-{{ $name }}
+  labels: {{- include "soc.labels" $root | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fn }}-{{ $name }}
+  labels: {{- include "soc.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  replicas: {{ $v.replicas }}
+  selector:
+    matchLabels: {{- include "soc.selector" (dict "root" $root "component" $name) | nindent 6 }}
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: {{- include "soc.labels" $root | nindent 8 }}
+        app.kubernetes.io/component: {{ $name }}
+      annotations:
+        checksum/config: {{ include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum }}
+    spec:
+      serviceAccountName: {{ $fn }}-{{ $name }}
+      automountServiceAccountToken: false
+      {{- if and $c.sandbox $root.Values.sandbox.runtimeClassName }}
+      runtimeClassName: {{ $root.Values.sandbox.runtimeClassName }}
+      {{- end }}
+      securityContext: {{- include "soc.podSecurity" $root | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "soc.selector" (dict "root" $root "component" $name) | nindent 14 }}
+      containers:
+        - name: {{ $name }}
+          image: {{ include "soc.image" $root }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          args: {{ $c.args | toJson }}
+          envFrom:
+            - configMapRef:
+                name: {{ $fn }}-{{ if $c.sandbox }}sandbox-config{{ else }}config{{ end }}
+            {{- range $c.secrets }}
+            - secretRef:
+                name: {{ index $root.Values.secrets . }}
+            {{- end }}
+          securityContext: {{- include "soc.containerSecurity" $root | nindent 12 }}
+          resources: {{- toYaml $v.resources | nindent 12 }}
+          {{- if $c.port }}
+          ports:
+            - name: http
+              containerPort: {{ $c.port }}
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+        {{- if $c.opa }}
+        # OPA como sidecar: decisiones en localhost y política recargada en caliente (--watch).
+        - name: opa
+          image: {{ $root.Values.opa.image }}
+          args: ["run", "--server", "--addr", "127.0.0.1:8181", "--watch", "--log-format", "json",
+                 "--disable-telemetry", "/policies/actions.rego", "/policies/data.json"]
+          securityContext: {{- include "soc.containerSecurity" $root | nindent 12 }}
+          resources: {{- toYaml $root.Values.opa.resources | nindent 12 }}
+          volumeMounts:
+            - name: opa-policy
+              mountPath: /policies
+              readOnly: true
+        {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 64Mi }
+        {{- if $c.opa }}
+        - name: opa-policy
+          configMap:
+            name: {{ $fn }}-opa-policy
+        {{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fn }}-{{ $name }}
+  labels: {{- include "soc.labels" $root | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {{- include "soc.selector" (dict "root" $root "component" $name) | nindent 6 }}
+{{- if $c.port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fn }}-{{ $name }}
+  labels: {{- include "soc.labels" $root | nindent 4 }}
+spec:
+  selector: {{- include "soc.selector" (dict "root" $root "component" $name) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $c.port }}
+      targetPort: http
+{{- end }}
+{{- end }}
+{{- if .Values.api.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fn }}
+  labels: {{- include "soc.labels" . | nindent 4 }}
+  annotations: {{- toYaml .Values.api.ingress.annotations | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.api.ingress.className }}
+  tls:
+    - hosts: [{{ .Values.api.ingress.host | quote }}]
+      secretName: {{ .Values.api.ingress.tlsSecret }}
+  rules:
+    - host: {{ .Values.api.ingress.host | quote }}
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fn }}-api
+                port: { name: http }
+{{- end }}

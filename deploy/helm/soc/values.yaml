@@ -1,0 +1,118 @@
+# Valores por defecto: seguros para producción. Ajuste imagen, dominios, direcciones y secretos.
+
+image:
+  repository: ghcr.io/kiront3/agentic-soc
+  tag: ""                 # por defecto .Chart.AppVersion; en prod use digest (image.digest)
+  digest: ""              # sha256:... (firmado con cosign en CI)
+  pullPolicy: IfNotPresent
+
+environment: prod
+logLevel: INFO
+
+llm:
+  provider: anthropic     # anthropic | mock
+  model: claude-opus-5-5
+  effort: medium
+  serverFallbacks: true
+
+langfuse:
+  enabled: true
+  baseUrl: https://cloud.langfuse.com   # o su Langfuse autoalojado
+
+auth:
+  jwtJwksUrl: https://login.su-idp.com/.well-known/jwks.json
+  jwtIssuer: https://login.su-idp.com/
+  jwtAudience: soc-api
+  jwtAlgorithms: '["RS256"]'
+
+# Dependencias externas al chart (Temporal Cloud o chart oficial; NATS con JetStream).
+temporal:
+  address: temporal-frontend.temporal.svc.cluster.local:7233
+  namespace: default
+  taskQueue: soc-incidents
+nats:
+  url: nats://nats.nats.svc.cluster.local:4222
+
+limits:
+  approvalTimeoutSeconds: 14400
+  maxBlockHours: 168
+  autoBlockMaxHours: 24
+  maxToolCallsPerIncident: 40
+  protectedNetworks: '["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8"]'
+
+# Kill switch: agentes deshabilitados al instante (OPA recarga la política con --watch).
+killSwitch:
+  disabledAgents: []
+
+# Secretos: NO ponga valores aquí. Use Secrets existentes o External Secrets Operator.
+#   existingSecret: SOC_SERVICE_TOKEN, SOC_AGENT_SERVICE_TOKEN, SOC_ACCEPTED_SERVICE_TOKENS, SOC_INGEST_TOKEN
+#   llmSecret (solo agentes): ANTHROPIC_API_KEY, SOC_LANGFUSE_PUBLIC_KEY, SOC_LANGFUSE_SECRET_KEY
+#   sandboxSecret (solo sandbox): SOC_ACCEPTED_SERVICE_TOKENS con el token del agente y scope sandbox:run
+secrets:
+  existingSecret: soc-secrets
+  llmSecret: soc-llm
+  sandboxSecret: soc-sandbox
+externalSecrets:
+  enabled: false
+  secretStoreRef: { name: vault-backend, kind: ClusterSecretStore }
+  remoteKeyPrefix: soc/prod
+
+api:
+  replicas: 2
+  resources:
+    requests: { cpu: 100m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 384Mi }
+  ingress:
+    enabled: true
+    className: nginx
+    host: soc-api.su-dominio.com
+    tlsSecret: soc-api-tls
+    annotations:
+      nginx.ingress.kubernetes.io/limit-rps: "20"
+      nginx.ingress.kubernetes.io/proxy-body-size: 64k
+
+ingest:
+  replicas: 2
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+
+worker:
+  replicas: 2
+  resources:
+    requests: { cpu: 100m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 384Mi }
+
+agents:
+  replicas: 2
+  resources:
+    requests: { cpu: 150m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+mcpSecops:
+  replicas: 2
+  resources:
+    requests: { cpu: 100m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 384Mi }
+
+sandbox:
+  replicas: 2
+  # Aislamiento adicional del kernel si su clúster lo ofrece (gVisor: "gvisor", Kata: "kata").
+  runtimeClassName: ""
+  timeoutSeconds: 5
+  memoryMb: 128
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+opa:
+  image: openpolicyagent/opa:1.22.4-static
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 250m, memory: 128Mi }
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: ingress-nginx
+  temporalNamespace: temporal
+  natsNamespace: nats

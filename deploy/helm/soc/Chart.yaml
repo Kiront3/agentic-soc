@@ -1,0 +1,6 @@
+apiVersion: v2
+name: soc
+description: Mini SOC multiagente (triage, investigación y contención) con A2A, NATS, Temporal, sandbox, OPA y Langfuse
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

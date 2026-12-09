@@ -1,0 +1,68 @@
+{{- $fn := include "soc.fullname" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fn }}-config
+  labels: {{- include "soc.labels" . | nindent 4 }}
+data:
+  SOC_ENVIRONMENT: {{ .Values.environment | quote }}
+  SOC_LOG_LEVEL: {{ .Values.logLevel | quote }}
+  SOC_LLM_PROVIDER: {{ .Values.llm.provider | quote }}
+  SOC_LLM_MODEL: {{ .Values.llm.model | quote }}
+  SOC_LLM_EFFORT: {{ .Values.llm.effort | quote }}
+  SOC_LLM_SERVER_FALLBACKS: {{ .Values.llm.serverFallbacks | quote }}
+  {{- if .Values.langfuse.enabled }}
+  SOC_LANGFUSE_BASE_URL: {{ .Values.langfuse.baseUrl | quote }}
+  {{- end }}
+  SOC_JWT_JWKS_URL: {{ .Values.auth.jwtJwksUrl | quote }}
+  SOC_JWT_ISSUER: {{ .Values.auth.jwtIssuer | quote }}
+  SOC_JWT_AUDIENCE: {{ .Values.auth.jwtAudience | quote }}
+  SOC_JWT_ALGORITHMS: {{ .Values.auth.jwtAlgorithms | quote }}
+  SOC_TEMPORAL_ADDRESS: {{ .Values.temporal.address | quote }}
+  SOC_TEMPORAL_NAMESPACE: {{ .Values.temporal.namespace | quote }}
+  SOC_TEMPORAL_TASK_QUEUE: {{ .Values.temporal.taskQueue | quote }}
+  SOC_NATS_URL: {{ .Values.nats.url | quote }}
+  SOC_TRIAGE_URL: "http://{{ $fn }}-triage:9101"
+  SOC_INVESTIGATION_URL: "http://{{ $fn }}-investigation:9102"
+  SOC_CONTAINMENT_URL: "http://{{ $fn }}-containment:9103"
+  SOC_MCP_SECOPS_URL: "http://{{ $fn }}-mcp-secops:8001/mcp"
+  SOC_MCP_ALLOWED_HOSTS: '["{{ $fn }}-mcp-secops:*","*.svc.cluster.local:*","localhost:*"]'
+  SOC_SANDBOX_MODE: "remote"
+  SOC_SANDBOX_URL: "http://{{ $fn }}-sandbox:9200"
+  SOC_POLICY_ENGINE: "opa"
+  SOC_OPA_URL: "http://127.0.0.1:8181/v1/data/soc/actions/decision"
+  SOC_APPROVAL_TIMEOUT_S: {{ .Values.limits.approvalTimeoutSeconds | quote }}
+  SOC_MAX_BLOCK_HOURS: {{ .Values.limits.maxBlockHours | quote }}
+  SOC_AUTO_BLOCK_MAX_HOURS: {{ .Values.limits.autoBlockMaxHours | quote }}
+  SOC_MAX_TOOL_CALLS_PER_INCIDENT: {{ .Values.limits.maxToolCallsPerIncident | quote }}
+  SOC_PROTECTED_NETWORKS: {{ .Values.limits.protectedNetworks | quote }}
+---
+# El sandbox recibe SOLO su propia configuración: ni URLs internas ni claves.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fn }}-sandbox-config
+  labels: {{- include "soc.labels" . | nindent 4 }}
+data:
+  SOC_ENVIRONMENT: {{ .Values.environment | quote }}
+  SOC_LOG_LEVEL: {{ .Values.logLevel | quote }}
+  SOC_SANDBOX_TIMEOUT_S: {{ .Values.sandbox.timeoutSeconds | quote }}
+  SOC_SANDBOX_MEMORY_MB: {{ .Values.sandbox.memoryMb | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fn }}-opa-policy
+  labels: {{- include "soc.labels" . | nindent 4 }}
+data:
+  actions.rego: |
+{{ .Files.Get "files/policies/actions.rego" | indent 4 }}
+  data.json: |
+    {
+      "kill_switch": {"disabled_agents": {{ .Values.killSwitch.disabledAgents | toJson }}},
+      "limits": {
+        "max_block_hours": {{ .Values.limits.maxBlockHours }},
+        "auto_block_max_hours": {{ .Values.limits.autoBlockMaxHours }},
+        "max_tool_calls_per_incident": {{ .Values.limits.maxToolCallsPerIncident }}
+      }
+    }

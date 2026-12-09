@@ -1,0 +1,14 @@
+{
+  "id": "SIEM-88412",
+  "source": "siem",
+  "rule_id": "linux-ssh-bruteforce-then-success",
+  "title": "Fuerza bruta SSH seguida de inicio de sesión exitoso en web-01",
+  "description": "48 intentos fallidos desde 203.0.113.45 en 8 minutos y después un login exitoso de la cuenta deploy.",
+  "severity": "high",
+  "timestamp": "2026-12-09T03:08:10Z",
+  "entities": {
+    "src_ip": "203.0.113.45",
+    "user": "deploy",
+    "host": "web-01"
+  }
+}

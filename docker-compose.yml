@@ -1,0 +1,173 @@
+# Entorno local completo. Arranque:  cp .env.example .env && docker compose up --build
+# Demo:                              python scripts/demo.py
+# Temporal UI:                       http://localhost:8233
+#
+# Redes segmentadas: cada servicio solo alcanza lo que necesita.
+#   edge    → expuesta al host (API y UI de Temporal)
+#   bus     → api / ingest ⇄ NATS                         (interna)
+#   flow    → api / ingest / worker ⇄ Temporal            (interna)
+#   a2a     → worker ⇄ agentes                            (interna)
+#   tools   → agentes ⇄ mcp-secops ⇄ OPA                  (interna)
+#   sandbox → SOLO contención ⇄ sandbox                   (interna, sin salida a internet)
+#   llm     → agentes → API del modelo y Langfuse         (única red con salida)
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs: ["/tmp:size=64m"]
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+x-app: &app
+  <<: *hardening
+  build: .
+  image: agentic-soc:dev
+  user: "10001:10001"
+  env_file: .env
+  environment: &app-env
+    SOC_POLICY_ENGINE: opa
+    SOC_SANDBOX_MODE: remote
+  deploy:
+    resources:
+      limits: { cpus: "1.0", memory: 512M, pids: 256 }
+
+# Solo los agentes reciben la clave del modelo (mínimo privilegio).
+x-agent-env: &agent-env
+  <<: *app-env
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+x-health: &health
+  interval: 10s
+  retries: 12
+
+services:
+  nats:
+    <<: *hardening
+    image: nats:2.12-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes: ["natsdata:/data"]
+    networks: [bus]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+
+  temporal:
+    # Servidor de desarrollo (un solo binario, SQLite). En producción: Temporal Cloud o el chart oficial.
+    image: temporalio/temporal:1.5.1
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/data/temporal.db", "--ui-port", "8233"]
+    volumes: ["temporaldata:/data"]
+    networks: [flow, edge]
+    ports: ["127.0.0.1:8233:8233"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      <<: *health
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"]
+
+  opa:
+    <<: *hardening
+    image: openpolicyagent/opa:1.22.4-static
+    command: ["run", "--server", "--addr", ":8181", "--log-level", "info", "--log-format", "json",
+              "--disable-telemetry", "/policies/actions.rego", "/policies/data.json"]
+    volumes: ["./policies:/policies:ro"]
+    networks: [tools]
+
+  mcp-secops:
+    <<: *app
+    command: ["uvicorn", "--factory", "soc.mcp_secops.server:app", "--host", "0.0.0.0", "--port", "8001", "--no-server-header"]
+    networks: [tools]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz')"]
+
+  sandbox:
+    # Ejecuta scripts generados por el LLM: sin red de salida, sin credenciales, recursos mínimos.
+    <<: *app
+    env_file: []
+    environment:
+      SOC_ACCEPTED_SERVICE_TOKENS: ${SOC_ACCEPTED_SERVICE_TOKENS:-dev-agent-token:agents:sandbox:run}
+    command: ["uvicorn", "--factory", "soc.sandbox.service:app", "--host", "0.0.0.0", "--port", "9200", "--no-server-header"]
+    networks: [sandbox]
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M, pids: 64 }
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9200/healthz')"]
+
+  triage:
+    <<: *app
+    environment: *agent-env
+    command: ["uvicorn", "--factory", "soc.agents.triage:app", "--host", "0.0.0.0", "--port", "9101", "--no-server-header"]
+    networks: [a2a, tools, llm]
+    depends_on: &agent-deps
+      mcp-secops: { condition: service_healthy }
+      opa: { condition: service_started }
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/healthz')"]
+
+  investigation:
+    <<: *app
+    environment: *agent-env
+    command: ["uvicorn", "--factory", "soc.agents.investigation:app", "--host", "0.0.0.0", "--port", "9102", "--no-server-header"]
+    networks: [a2a, tools, llm]
+    depends_on: *agent-deps
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9102/healthz')"]
+
+  containment:
+    <<: *app
+    environment: *agent-env
+    command: ["uvicorn", "--factory", "soc.agents.containment:app", "--host", "0.0.0.0", "--port", "9103", "--no-server-header"]
+    networks: [a2a, tools, llm, sandbox]
+    depends_on:
+      mcp-secops: { condition: service_healthy }
+      opa: { condition: service_started }
+      sandbox: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9103/healthz')"]
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "soc.worker"]
+    networks: [flow, a2a]
+    depends_on:
+      temporal: { condition: service_healthy }
+      triage: { condition: service_healthy }
+      investigation: { condition: service_healthy }
+      containment: { condition: service_healthy }
+
+  ingest:
+    <<: *app
+    command: ["python", "-m", "soc.ingest.consumer"]
+    networks: [bus, flow]
+    depends_on:
+      nats: { condition: service_healthy }
+      temporal: { condition: service_healthy }
+
+  api:
+    <<: *app
+    ports: ["127.0.0.1:8000:8000"]
+    networks: [edge, bus, flow]
+    depends_on:
+      nats: { condition: service_healthy }
+      temporal: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+
+networks:
+  edge: {}
+  llm: {}
+  bus: { internal: true }
+  flow: { internal: true }
+  a2a: { internal: true }
+  tools: { internal: true }
+  sandbox: { internal: true }
+
+volumes:
+  natsdata: {}
+  temporaldata: {}

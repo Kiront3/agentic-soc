@@ -1,0 +1,12 @@
+{
+  "id": "IDS-77120",
+  "source": "ids",
+  "rule_id": "ids-internal-port-scan",
+  "title": "Escaneo de puertos interno",
+  "description": "10.20.0.5 escaneó 3 hosts en 60 s.",
+  "severity": "medium",
+  "timestamp": "2026-12-09T03:50:00Z",
+  "entities": {
+    "src_ip": "10.20.0.5"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "id": "IDP-20931",
+  "source": "idp",
+  "rule_id": "idp-impossible-travel-mfa-fatigue",
+  "title": "Viaje imposible y fatiga de MFA para ana.lopez",
+  "description": "Login desde CDMX y 8 minutos después desde Frankfurt (Tor) tras 5 push de MFA rechazados.",
+  "severity": "medium",
+  "timestamp": "2026-12-09T03:38:00Z",
+  "entities": {
+    "src_ip": "185.220.101.1",
+    "user": "ana.lopez"
+  }
+}

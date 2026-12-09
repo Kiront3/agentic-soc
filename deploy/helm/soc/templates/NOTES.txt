@@ -1,0 +1,9 @@
+agentic-soc desplegado en el namespace {{ .Release.Namespace }}.
+
+Requisitos externos:
+  - Temporal en {{ .Values.temporal.address }}
+  - NATS con JetStream en {{ .Values.nats.url }}
+  - Secrets: {{ .Values.secrets.existingSecret }}, {{ .Values.secrets.llmSecret }}, {{ .Values.secrets.sandboxSecret }}
+
+Kill switch de un agente (sin redeploy):
+  helm upgrade {{ .Release.Name }} . --reuse-values --set 'killSwitch.disabledAgents={containment}'

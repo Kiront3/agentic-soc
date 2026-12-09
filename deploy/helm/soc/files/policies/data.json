@@ -1,0 +1,4 @@
+{
+  "kill_switch": {"disabled_agents": []},
+  "limits": {"max_block_hours": 168, "auto_block_max_hours": 24, "max_tool_calls_per_incident": 40}
+}
